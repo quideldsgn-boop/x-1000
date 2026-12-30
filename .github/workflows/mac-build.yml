@@ -1,0 +1,47 @@
+name: X-1000 for Apple Silicon
+on:
+  push:
+    branches: [mac-m1]
+permissions:
+  contents: read
+jobs:
+  arm64:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply Mac port and prepare source
+        run: |
+          git apply --exclude='.gitignore' --exclude='LEEME.md' --exclude='.github/*' mac-m1.patch
+          mkdir dist
+          zip -qr dist/Source.zip CMakeLists.txt src tests mac Compilar.command LICENSE LEEME.md
+      - name: Build and test on arm64
+        run: bash Compilar.command
+      - name: Package local libraries and verify the application
+        run: |
+          brew install dylibbundler
+          app=build-m1/X-1000.app
+          exe="$app/Contents/MacOS/X-1000"
+          libs="$app/Contents/Frameworks"
+          dylibbundler -od -b -x "$exe" -d "$libs" -p '@executable_path/../Frameworks/'
+          for lib in "$libs"/*.dylib; do
+            codesign --force --sign - "$lib"
+          done
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          for obj in "$exe" "$libs"/*.dylib; do
+            otool -L "$obj"
+            if otool -L "$obj" | grep -E '/opt/homebrew|/usr/local'; then exit 1; fi
+          done
+          "$exe" --help
+          ditto -c -k --keepParent "$app" dist/X-1000-arm64.zip
+          cp LEEME.md LICENSE mac/VERIFICACION.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X-1000-Mac-arm64
+          path: dist/
+          if-no-files-found: error
