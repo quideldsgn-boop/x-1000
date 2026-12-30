@@ -1,0 +1,577 @@
+diff --git a/.github/workflows/mac.yml b/.github/workflows/mac.yml
+new file mode 100644
+index 0000000..8c3ca17
+--- /dev/null
++++ b/.github/workflows/mac.yml
+@@ -0,0 +1,10 @@
++name: Verificar X-1000 en Apple Silicon
++on: workflow_dispatch
++permissions:
++  contents: read
++jobs:
++  mac:
++    runs-on: macos-15
++    steps:
++      - uses: actions/checkout@v4
++      - run: bash Compilar.command
+diff --git a/.github/workflows/windows-main.yml b/.github/workflows/windows-main.yml
+index b683fc9..44bb671 100644
+--- a/.github/workflows/windows-main.yml
++++ b/.github/workflows/windows-main.yml
+@@ -60,6 +60,7 @@ jobs:
+             git
+             mingw-w64-ucrt-x86_64-toolchain
+             mingw-w64-ucrt-x86_64-cmake
++            mingw-w64-ucrt-x86_64-nlohmann-json
+             mingw-w64-ucrt-x86_64-ninja
+             mingw-w64-ucrt-x86_64-pkgconf
+             mingw-w64-ucrt-x86_64-glfw
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..91b1f7c
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,5 @@
++/build-m1/
++/build/
++/third_party/
++/ableton-link/
++.DS_Store
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index be0cec1..bd43c8f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,29 +19,22 @@ include(FetchContent)
+ find_package(Threads REQUIRED)
+ find_package(PkgConfig REQUIRED)
+ 
+-# --- Fetch nlohmann/json library (header-only) --------------------------------
+-FetchContent_Declare(
+-    nlohmann_json
+-    GIT_REPOSITORY https://github.com/nlohmann/json.git
+-    GIT_TAG v3.11.2
+-)
+-FetchContent_GetProperties(nlohmann_json)
+-if(NOT nlohmann_json_POPULATED)
+-    FetchContent_Populate(nlohmann_json)
+-    # Create a dummy library just for the include path
+-    add_library(nlohmann_json INTERFACE)
+-    target_include_directories(nlohmann_json INTERFACE "${nlohmann_json_SOURCE_DIR}/single_include")
++find_package(nlohmann_json 3.11 REQUIRED)
++if(APPLE)
++    enable_language(OBJCXX)
++    set(CMAKE_OBJCXX_STANDARD 20)
++    set(FILE_PICKER mac/FileDialog.mm)
++else()
++    set(FILE_PICKER src/gui/FileDialog.cpp)
+ endif()
+-set(NLOHMANN_JSON_INCLUDE_DIR "${nlohmann_json_SOURCE_DIR}/single_include")
+-
+-pkg_check_modules(RTMIDI     REQUIRED rtmidi)
+-pkg_check_modules(RUBBERBAND REQUIRED rubberband)
+-pkg_check_modules(GLFW3      REQUIRED glfw3)
++pkg_check_modules(RTMIDI     REQUIRED IMPORTED_TARGET rtmidi)
++pkg_check_modules(RUBBERBAND REQUIRED IMPORTED_TARGET rubberband)
++pkg_check_modules(GLFW3      REQUIRED IMPORTED_TARGET glfw3)
+ find_package(OpenGL REQUIRED)
+ 
+ # --- Third-party paths -------------------------------------------------------
+-set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
+-set(MINIAUDIO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
++set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui" CACHE PATH "ImGui")
++set(MINIAUDIO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party" CACHE PATH "miniaudio")
+ 
+ # --- ImGui library -----------------------------------------------------------
+ add_library(imgui STATIC
+@@ -56,7 +49,7 @@ target_include_directories(imgui PUBLIC
+     ${IMGUI_DIR}
+     ${IMGUI_DIR}/backends
+ )
+-target_link_libraries(imgui PUBLIC ${GLFW3_LIBRARIES} OpenGL::GL)
++target_link_libraries(imgui PUBLIC PkgConfig::GLFW3 OpenGL::GL)
+ target_compile_options(imgui PRIVATE -w)  # suppress imgui warnings
+ 
+ # --- Core library ------------------------------------------------------------
+@@ -66,7 +59,7 @@ add_library(xpad_core STATIC
+     src/audio/AudioScheduler.cpp
+     src/audio/TimeStretch.cpp
+     src/config/Config.cpp
+-    src/gui/FileDialog.cpp
++    ${FILE_PICKER}
+     src/gui/MainWindow.cpp
+     src/link/LinkManager.cpp
+     src/midi/MidiManager.cpp
+@@ -88,10 +81,10 @@ endif()
+ target_link_libraries(xpad_core PUBLIC
+     Threads::Threads
+     imgui
+-    nlohmann_json
+-    ${RTMIDI_LIBRARIES}
+-    ${RUBBERBAND_LIBRARIES}
+-    ${GLFW3_LIBRARIES}
++    nlohmann_json::nlohmann_json
++    PkgConfig::RTMIDI
++    PkgConfig::RUBBERBAND
++    PkgConfig::GLFW3
+     OpenGL::GL
+ )
+ 
+@@ -140,3 +133,17 @@ add_executable(x-1000-tests tests/LinkManagerTests.cpp)
+ target_link_libraries(x-1000-tests PRIVATE xpad_core)
+ 
+ add_test(NAME x-1000-tests COMMAND x-1000-tests)
++
++if(APPLE)
++    target_link_libraries(xpad_core PUBLIC "-framework AppKit" "-framework CoreAudio"
++        "-framework AudioToolbox" "-framework CoreFoundation" "-framework CoreMIDI"
++        "-framework CoreServices" "-framework Accelerate")
++    target_compile_definitions(xpad_core PUBLIC GL_SILENCE_DEPRECATION)
++    set_target_properties(x-1000 PROPERTIES MACOSX_BUNDLE TRUE OUTPUT_NAME "X-1000"
++        MACOSX_BUNDLE_GUI_IDENTIFIER "local.x1000.mpd218"
++        MACOSX_BUNDLE_BUNDLE_NAME "X-1000"
++        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/mac/Info.plist")
++endif()
++add_executable(mpd-test tests/MPD.cpp)
++target_link_libraries(mpd-test PRIVATE xpad_core)
++add_test(NAME mpd-profile COMMAND mpd-test)
+diff --git a/Compilar.command b/Compilar.command
+new file mode 100755
+index 0000000..b809014
+--- /dev/null
++++ b/Compilar.command
+@@ -0,0 +1,33 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")"
++export PATH="/opt/homebrew/bin:$PATH"
++if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then echo 'Se necesita macOS en Apple Silicon y Terminal nativo.'; exit 1; fi
++xcode-select -p >/dev/null || { echo 'Instala las herramientas con xcode-select --install'; exit 1; }
++command -v brew >/dev/null || { echo 'Instala Homebrew desde https://brew.sh y vuelve a ejecutar este archivo.'; exit 1; }
++brew install cmake pkgconf glfw rtmidi rubberband nlohmann-json
++D="$PWD/build-m1/vendor"
++mkdir -p "$D"
++checkout() {
++    if [[ ! -d "$D/$1/.git" ]]; then
++        git clone --depth 1 --branch "$3" --recurse-submodules "https://github.com/$2.git" "$D/$1"
++    fi
++    git -C "$D/$1" describe --tags --exact-match | grep -Fx "$3"
++}
++checkout imgui ocornut/imgui v1.91.9b
++checkout link Ableton/link Link-3.1.3
++checkout audio mackron/miniaudio 0.11.22
++cmake -S . -B build-m1 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release \
++  -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DXPAD_USE_ABLETON_LINK=ON \
++  -DABLETON_LINK_DIR="$D/link" -DIMGUI_DIR="$D/imgui" -DMINIAUDIO_DIR="$D/audio"
++cmake --build build-m1 --parallel 2
++ctest --test-dir build-m1 --output-on-failure
++app="$PWD/build-m1/X-1000.app"
++bin="$app/Contents/MacOS/X-1000"
++plutil -lint "$app/Contents/Info.plist"
++lipo -verify_arch arm64 "$bin"
++codesign --force --sign - "$app"
++codesign --verify --strict "$app"
++"$bin" --help
++echo "Aplicación local lista en $app"
++if [[ -z "${CI:-}" ]]; then open -R "$app"; fi
+diff --git a/LEEME.md b/LEEME.md
+new file mode 100644
+index 0000000..3c15a35
+--- /dev/null
++++ b/LEEME.md
+@@ -0,0 +1,30 @@
++# X-1000 para Mac · versión experimental M1
++
++Adaptación del sampler X-1000 de Manoel Rodrigues, GPL-3.0. Este paquete contiene código fuente y una receta de compilación local. Los rolls se sincronizan por Ableton Link. No requiere Ableton Live ni captura el audio de Serato. Pitch y filtro afectan solo al sample.
++
++## Crear la aplicación
++
++1. Usa un Mac Apple Silicon con macOS actualizado, las herramientas de desarrollo de Apple y [Homebrew](https://brew.sh). Si faltan las herramientas, ejecuta `xcode-select --install` en Terminal.
++2. Descomprime el ZIP. En Terminal escribe `bash ` con un espacio al final, arrastra el archivo Compilar.command a la ventana y pulsa Intro.
++3. El script instala dependencias de desarrollo con Homebrew, descarga ImGui, Ableton Link y miniaudio desde GitHub, compila con dos procesos, ejecuta las pruebas y firma localmente la aplicación. Requiere internet y espacio en disco. No requiere acceso a tu cuenta de GitHub.
++4. Si termina correctamente, Finder mostrará build-m1/X-1000.app. La app usa bibliotecas locales de Homebrew. No está notarizada ni empaquetada para distribuirse como binario independiente.
++5. Sigue mac/VERIFICACION.md para la prueba de audio. Importa tus propios samples. No se incluyen grabaciones de terceros.
++
++## Perfil inicial del Akai
++
++Conecta el MPD218 antes del arranque. El perfil propuesto espera canal MIDI 1, notas consecutivas y CC absolutos. Los programas del Akai pueden variar. El modo MIDI Learn permite cambiar las asignaciones sin modificar el dispositivo. El número de nota es la referencia para asignar cada pad.
++
++| Pads | Notas MIDI | Funciones en orden |
++|---|---|---|
++| 1 a 4 | 36 a 39 | Rolls de 1/8, 1/4, 1/2 y 1 beat |
++| 5 a 8 | 40 a 43 | Roll de 2 beats, STOP, sample anterior, siguiente |
++| 9 a 12 | 44 a 47 | Cuantización, TAP, nudge atrás, nudge adelante |
++| 13 a 16 | 48 a 51 | Libres |
++
++Las perillas usan CC 3 para pitch, CC 9 para filtro y CC 12 para nivel del sampler. Pulsa de nuevo el mismo roll para detenerlo o usa STOP. El volumen inicial es 25 %. Los valores y samples se guardan en ~/Library/Application Support/X-1000 Mac/. Para recuperar el perfil inicial cierra X-1000 y mueve xpad_config.json a otra carpeta.
++
++## Procedencia y pruebas
++
++Base [manoelpiovesan/x-1000](https://github.com/manoelpiovesan/x-1000/tree/aeecf197cfce578da9f9719c6a33b5bf7dd12aaf) en la revisión aeecf197cfce578da9f9719c6a33b5bf7dd12aaf. Cambios del 29 de diciembre de 2026 bajo GPL-3.0. El README original corresponde al proyecto de origen. La carpeta contiene los fuentes y pruebas, sin dependencias vendorizadas. Compilar.command obtiene las dependencias externas. mac-m1.patch incluye los cambios para aplicar con git apply en la revisión de origen. El workflow mac.yml permite verificar manualmente la compilación en GitHub Actions.
++
++Se comprobaron en Linux las pruebas originales con reloj simulado, la persistencia y unicidad del perfil y la sintaxis de las unidades C++ portables. Quedan por probar AppKit, Core MIDI, el enlace real con Serato y el audio compartido con la DDJ-GRV6 en macOS.
+diff --git a/mac/FileDialog.mm b/mac/FileDialog.mm
+new file mode 100644
+index 0000000..a03094c
+--- /dev/null
++++ b/mac/FileDialog.mm
+@@ -0,0 +1,30 @@
++// X-1000 Mac changes 2026-12-29. GPL-3.0
++#import <AppKit/AppKit.h>
++#include "gui/FileDialog.hpp"
++#include <stdexcept>
++namespace xpad::gui {
++void prepareStorage() {
++    @autoreleasepool {
++        NSURL *root = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory
++                                                        inDomains:NSUserDomainMask].firstObject;
++        if (!root) throw std::runtime_error("No se pudo localizar Application Support");
++        NSURL *folder = [root URLByAppendingPathComponent:@"X-1000 Mac" isDirectory:YES];
++        std::filesystem::path p(folder.fileSystemRepresentation);
++        std::filesystem::create_directories(p / "samples");
++        std::filesystem::current_path(p);
++    }
++}
++std::vector<std::filesystem::path> pickAudioFiles() {
++    std::vector<std::filesystem::path> files;
++    @autoreleasepool {
++        NSOpenPanel *panel = [NSOpenPanel openPanel];
++        panel.canChooseDirectories = NO;
++        panel.allowsMultipleSelection = YES;
++        panel.allowedFileTypes = @[@"wav", @"flac", @"mp3"];
++        if ([panel runModal] == NSModalResponseOK) {
++            for (NSURL *u in panel.URLs) files.emplace_back(u.fileSystemRepresentation);
++        }
++    }
++    return files;
++}
++}
+diff --git a/mac/Info.plist b/mac/Info.plist
+new file mode 100644
+index 0000000..0aba0ce
+--- /dev/null
++++ b/mac/Info.plist
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>CFBundleExecutable</key><string>X-1000</string>
++<key>CFBundleName</key><string>X-1000</string>
++<key>CFBundleIdentifier</key><string>local.x1000.mpd218</string>
++<key>CFBundlePackageType</key><string>APPL</string>
++<key>CFBundleShortVersionString</key><string>1.3.1</string>
++<key>CFBundleVersion</key><string>1</string>
++<key>NSHighResolutionCapable</key><true/>
++<key>NSLocalNetworkUsageDescription</key><string>X-1000 usa Ableton Link para sincronizar el tempo con Serato y otras aplicaciones.</string>
++</dict></plist>
+diff --git a/mac/VERIFICACION.md b/mac/VERIFICACION.md
+new file mode 100644
+index 0000000..f5a56fc
+--- /dev/null
++++ b/mac/VERIFICACION.md
+@@ -0,0 +1,9 @@
++# Prueba de sonido
++
++1. Conecta el MPD218 antes de abrir X-1000. Baja el nivel de escucha. Carga un WAV corto propio mediante Import o arrastrando el archivo.
++2. Prueba primero con la salida del Mac. Pulsa un roll y luego STOP. Si el Akai envía otras notas, activa MIDI Learn, selecciona cada control y mueve o pulsa el control físico. Desactiva MIDI Learn.
++3. Cierra y abre la aplicación. Comprueba que conserva el puerto, el sample y las asignaciones.
++4. Conecta la GRV6, inicia Serato DJ Pro y activa Link y la sincronización del deck. Acepta el permiso de red local si macOS lo solicita. Evita usar TAP durante una sesión sincronizada porque puede cambiar el tempo compartido.
++5. Selecciona la GRV6 como salida de X-1000 y prueba un cambio pequeño de BPM. Comprueba por separado el master y la preescucha. El programa abre una salida estéreo y no controla el ruteo interno de Serato.
++6. Si la GRV6 no acepta los dos programas o los rolls salen por la preescucha, cambia X-1000 a la salida USB de la Xenyx. Mantén la GRV6 en las entradas 3/4, deja 7/8 sin cables y STREAM TO MIX desactivado. Sube lentamente el nivel 7/8. Para evitar realimentación, no monitorices la entrada USB de la mesa en el Mac.
++7. Antes de usar en público, comprueba durante 20 minutos el audio, la carga de CPU y la respuesta al cambiar de tempo. Si falla Link, revisa que el equipo aparezca como par y que la aplicación indique Ableton Link en lugar de Simulation.
+diff --git a/src/app/App.cpp b/src/app/App.cpp
+index 33500da..7ee032e 100644
+--- a/src/app/App.cpp
++++ b/src/app/App.cpp
+@@ -1,4 +1,5 @@
+ #include "app/App.hpp"
++#include "midi/MPD218.hpp"
+ #include "core/Logger.hpp"
+ #include "samples/SampleLoader.hpp"
+ 
+@@ -63,7 +64,12 @@ App::App(Config config) : cfg_(config) {
+     if (!cfg_.configFile.empty()) {
+         xCfg_.load(cfg_.configFile);
+     } else {
+-        xCfg_.load(xpad::config::XPadConfig::defaultPath());
++        const auto path = xpad::config::XPadConfig::defaultPath();
++#ifdef __APPLE__
++        if (!std::filesystem::exists(path)) xpad::midi::mpdDefaults(xCfg_);
++        else
++#endif
++        xCfg_.load(path);
+     }
+     xCfg_.initialTempoBpm = cfg_.initialTempoBpm;
+     xCfg_.quantum         = cfg_.quantum;
+@@ -124,7 +130,10 @@ void App::initSubsystems() {
+ 
+     midiManager_ = std::make_shared<xpad::midi::MidiManager>();
+     midiManager_->setCallback([this](const xpad::midi::MidiMessage& msg) {
+-        onMidiMessage(msg);
++        if (!msg.isNoteOn() && !msg.isCC()) return;
++        std::lock_guard lock(queueMutex_);
++        if (queue_.size() >= 512) queue_.pop_front();
++        queue_.push_back(msg);
+     });
+ 
+     const auto midiPorts = midiManager_->listPorts();
+@@ -151,6 +160,10 @@ void App::initSubsystems() {
+             opened = midiManager_->openPortByName(xCfg_.midiPortName);
+         }
+ 
++#ifdef __APPLE__
++        if (!opened) opened = midiManager_->openPortByName("MPD218");
++        // Leave other hardware alone until explicitly chosen in the GUI.
++#else
+         // 2) Prefer a real hardware port.
+         if (!opened) {
+             for (std::size_t i = 0; i < midiPorts.size(); ++i) {
+@@ -180,6 +193,7 @@ void App::initSubsystems() {
+             }
+         }
+ 
++#endif
+         if (!opened) {
+             core::Logger::warn("MIDI: falha ao abrir qualquer porta (verifique se outro software nao esta segurando a controladora)");
+         }
+@@ -444,6 +458,7 @@ void App::beginMidiLearn(const std::string& controlId) {
+ }
+ 
+ void App::applyMidiControl(const std::string& controlId, const xpad::midi::MidiMessage& msg) {
++    if (controlId == "stop") { selectRoll(-1, 1.f); return; }
+     if (controlId == "trigger") {
+         const float vol = msg.isCC() ? (static_cast<float>(msg.data2) / 127.0f)
+                                      : std::max(0.05f, static_cast<float>(msg.data2) / 127.0f);
+@@ -504,6 +519,15 @@ void App::applyMidiControl(const std::string& controlId, const xpad::midi::MidiM
+     }
+ }
+ 
++void App::drainMidi() {
++    decltype(queue_) events;
++    {
++        std::lock_guard lock(queueMutex_);
++        events.swap(queue_);
++    }
++    for (const auto& msg : events) onMidiMessage(msg);
++}
++
+ void App::onMidiMessage(const xpad::midi::MidiMessage& msg) {
+     {
+         std::ostringstream midi;
+@@ -534,6 +558,9 @@ void App::onMidiMessage(const xpad::midi::MidiMessage& msg) {
+         b.number = static_cast<int>(msg.data1);
+         b.channel = static_cast<int>(msg.channel());
+ 
++        std::erase_if(xCfg_.midiLearnBindings, [&](const auto& old) {
++            return old.controlId != b.controlId && messageMatchesBinding(msg, old);
++        });
+         bool replaced = false;
+         for (auto& existing : xCfg_.midiLearnBindings) {
+             if (existing.controlId == b.controlId) {
+@@ -559,6 +586,7 @@ void App::onMidiMessage(const xpad::midi::MidiMessage& msg) {
+         return;
+     }
+ 
++    if (!midiBindingByControl_.empty()) return;
+     // Fallback legacy: any NoteOn triggers current active roll.
+     if (msg.isNoteOn()) {
+         const float vol = std::max(0.05f, static_cast<float>(msg.data2) / 127.0f);
+@@ -605,6 +633,7 @@ void App::runHeadless() {
+     const auto finishesAt = startedAt + cfg_.runFor;
+ 
+     while (std::chrono::steady_clock::now() < finishesAt) {
++        drainMidi();
+         const auto snap = linkManager_->snapshot();
+         std::ostringstream oss;
+         oss << std::fixed << std::setprecision(2)
+@@ -620,11 +649,10 @@ void App::runHeadless() {
+ }
+ 
+ void App::runGui() {
+-    activeRollButton_ = (xCfg_.globalQuantization >= 0 && xCfg_.globalQuantization <= 4)
+-        ? xCfg_.globalQuantization
+-        : -1;
++    activeRollButton_ = -1;
+ 
+     xpad::gui::GuiHandlers handlers;
++    handlers.pollMidi = [this] { drainMidi(); };
+     handlers.onTrigger = [this]() {
+         onTrigger(1.0f);
+     };
+diff --git a/src/app/App.hpp b/src/app/App.hpp
+index 7bcb9b6..76bab90 100644
+--- a/src/app/App.hpp
++++ b/src/app/App.hpp
+@@ -8,6 +8,7 @@
+ #include "samples/SampleBank.hpp"
+ #include <chrono>
+ #include <deque>
++#include <mutex>
+ #include <filesystem>
+ #include <memory>
+ #include <string>
+@@ -58,6 +59,9 @@ private:
+     void applyMidiControl(const std::string& controlId, const xpad::midi::MidiMessage& msg);
+     void rebuildMidiBindingCache();
+ 
++    void drainMidi();
++    std::mutex queueMutex_;
++    std::deque<xpad::midi::MidiMessage> queue_;
+     Config cfg_;
+     xpad::config::XPadConfig xCfg_;
+ 
+diff --git a/src/gui/MainWindow.cpp b/src/gui/MainWindow.cpp
+index ba6d1cd..0519b47 100644
+--- a/src/gui/MainWindow.cpp
++++ b/src/gui/MainWindow.cpp
+@@ -44,7 +44,12 @@ bool MainWindow::init(int width, int height, const char* title) {
+     }
+ 
+     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
++#ifdef __APPLE__
++    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
++    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
++#else
+     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
++#endif
+     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+     glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+ 
+@@ -86,7 +91,11 @@ bool MainWindow::init(int width, int height, const char* title) {
+     }
+ 
+     ImGui_ImplGlfw_InitForOpenGL(impl_->window, true);
++#ifdef __APPLE__
++    ImGui_ImplOpenGL3_Init("#version 150");
++#else
+     ImGui_ImplOpenGL3_Init("#version 330");
++#endif
+ 
+     impl_->open = true;
+     core::Logger::info("MainWindow: initialized");
+@@ -275,6 +284,7 @@ void MainWindow::run(const xpad::link::LinkManager& linkManager,
+ 
+     while (!glfwWindowShouldClose(impl_->window)) {
+         glfwPollEvents();
++        if (handlers_.pollMidi) handlers_.pollMidi();
+ 
+         // Imports run before the frame so the sample list is stable while drawing.
+         if (impl_->wantImportDialog) {
+@@ -300,7 +310,7 @@ void MainWindow::run(const xpad::link::LinkManager& linkManager,
+ 
+         ImGui::SetNextWindowPos({0, 0}, ImGuiCond_Always);
+         int fbW{0}, fbH{0};
+-        glfwGetFramebufferSize(impl_->window, &fbW, &fbH);
++        glfwGetWindowSize(impl_->window, &fbW, &fbH);
+         ImGui::SetNextWindowSize({static_cast<float>(fbW), static_cast<float>(fbH)}, ImGuiCond_Always);
+         ImGui::Begin("X-1000 | @manoelpiovesan", nullptr,
+                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+@@ -497,6 +507,12 @@ void MainWindow::run(const xpad::link::LinkManager& linkManager,
+             }
+         }
+ 
++        ImGui::SetCursorScreenPos(P(462, 274));
++        if (ImGui::Button("STOP", {48, 36})) {
++            if (midiLearnMode) beginLearn("stop");
++            else if (handlers_.onRulerChange) handlers_.onRulerChange(-1);
++        }
++
+         // ---- settings / routing strip ----
+         {
+             const float sy = 342.0f;
+@@ -504,7 +520,7 @@ void MainWindow::run(const xpad::link::LinkManager& linkManager,
+ 
+             std::vector<std::string> midiComboStorage;
+             std::vector<const char*> midiComboItems;
+-            makeComboItems("Auto (first available)", midiPorts, midiComboStorage, midiComboItems);
++            makeComboItems("Select MIDI input", midiPorts, midiComboStorage, midiComboItems);
+             int midiSelected = indexFromValue(midiPorts, cfg.midiPortName);
+             ImGui::SetCursorScreenPos(P(80, sy));
+             ImGui::SetNextItemWidth(280.0f);
+diff --git a/src/gui/MainWindow.hpp b/src/gui/MainWindow.hpp
+index 774c5db..357084e 100644
+--- a/src/gui/MainWindow.hpp
++++ b/src/gui/MainWindow.hpp
+@@ -14,6 +14,7 @@
+ namespace xpad::gui {
+ 
+ struct GuiHandlers {
++    std::function<void()> pollMidi;
+     std::function<void()>                           onTrigger;
+     std::function<void(float volume)>               onMasterVolumeChange;
+     std::function<void(float semitones)>            onPitchChange;
+diff --git a/src/main.cpp b/src/main.cpp
+index c55d8a5..c0e45f7 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -7,6 +7,9 @@
+ #include <string>
+ #include <string_view>
+ 
++#ifdef __APPLE__
++namespace xpad::gui { void prepareStorage(); }
++#endif
+ namespace {
+ 
+ void printUsage() {
+@@ -25,6 +28,9 @@ int main(int argc, char** argv) {
+     xpad::app::App::Config config;
+ 
+     try {
++#ifdef __APPLE__
++        xpad::gui::prepareStorage();
++#endif
+         for (int index = 1; index < argc; ++index) {
+             const std::string arg = argv[index];
+ 
+diff --git a/src/midi/MPD218.hpp b/src/midi/MPD218.hpp
+new file mode 100644
+index 0000000..da703a8
+--- /dev/null
++++ b/src/midi/MPD218.hpp
+@@ -0,0 +1,20 @@
++// X-1000 Mac changes 2026-12-29. GPL-3.0
++#pragma once
++#include "config/Config.hpp"
++namespace xpad::midi {
++inline void mpdDefaults(config::XPadConfig& cfg) {
++    cfg.masterVolume = 0.25f;
++    cfg.globalQuantization = -1;
++    cfg.midiPortName = "MPD218";
++    // Notes 36..47, channel 1. Bank A can be reassigned with MIDI Learn.
++    const char* pads[] = {"roll_0","roll_1","roll_2","roll_3",
++                          "roll_4","stop","sample_prev","sample_next",
++                          "quantize","tap","nudge_minus","nudge_plus"};
++    cfg.midiLearnBindings.clear();
++    int n=36;
++    for(auto id : pads) cfg.midiLearnBindings.push_back({id,"note",n++,0});
++    cfg.midiLearnBindings.push_back({"pitch","cc",3,0});
++    cfg.midiLearnBindings.push_back({"filter","cc",9,0});
++    cfg.midiLearnBindings.push_back({"master","cc",12,0});
++}
++}
+diff --git a/tests/MPD.cpp b/tests/MPD.cpp
+new file mode 100644
+index 0000000..4ad53c1
+--- /dev/null
++++ b/tests/MPD.cpp
+@@ -0,0 +1,20 @@
++#include "midi/MPD218.hpp"
++#include <set>
++#include <utility>
++#include <filesystem>
++int main(){
++    xpad::config::XPadConfig cfg, copy;
++    xpad::midi::mpdDefaults(cfg);
++    auto path=std::filesystem::current_path()/"profile-test.json";
++    if(std::filesystem::exists(path) || !cfg.save(path.string()) || !copy.load(path.string())) return 1;
++    std::filesystem::remove(path);
++    if(copy.masterVolume!=0.25f || copy.midiPortName!="MPD218" || copy.globalQuantization!=-1) return 2;
++    std::set<std::pair<std::string,int>> inputs;
++    std::set<std::string> actions;
++    for(auto& b:copy.midiLearnBindings){
++        if(b.channel!=0 || !inputs.emplace(b.messageType,b.number).second || !actions.insert(b.controlId).second) return 3;
++        if(b.controlId=="stop" && b.number!=41) return 4;
++    }
++    if(inputs.size()!=15 || !actions.count("stop")) return 5;
++    for(int i=0;i<5;i++) if(!actions.count("roll_"+std::to_string(i))) return 6;
++}
