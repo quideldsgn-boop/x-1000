@@ -1,42 +1,3 @@
-diff --git a/.github/workflows/mac.yml b/.github/workflows/mac.yml
-new file mode 100644
-index 0000000..8c3ca17
---- /dev/null
-+++ b/.github/workflows/mac.yml
-@@ -0,0 +1,10 @@
-+name: Verificar X-1000 en Apple Silicon
-+on: workflow_dispatch
-+permissions:
-+  contents: read
-+jobs:
-+  mac:
-+    runs-on: macos-15
-+    steps:
-+      - uses: actions/checkout@v4
-+      - run: bash Compilar.command
-diff --git a/.github/workflows/windows-main.yml b/.github/workflows/windows-main.yml
-index b683fc9..44bb671 100644
---- a/.github/workflows/windows-main.yml
-+++ b/.github/workflows/windows-main.yml
-@@ -60,6 +60,7 @@ jobs:
-             git
-             mingw-w64-ucrt-x86_64-toolchain
-             mingw-w64-ucrt-x86_64-cmake
-+            mingw-w64-ucrt-x86_64-nlohmann-json
-             mingw-w64-ucrt-x86_64-ninja
-             mingw-w64-ucrt-x86_64-pkgconf
-             mingw-w64-ucrt-x86_64-glfw
-diff --git a/.gitignore b/.gitignore
-new file mode 100644
-index 0000000..91b1f7c
---- /dev/null
-+++ b/.gitignore
-@@ -0,0 +1,5 @@
-+/build-m1/
-+/build/
-+/third_party/
-+/ableton-link/
-+.DS_Store
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index be0cec1..bd43c8f 100644
 --- a/CMakeLists.txt
@@ -173,42 +134,6 @@ index 0000000..b809014
 +"$bin" --help
 +echo "Aplicación local lista en $app"
 +if [[ -z "${CI:-}" ]]; then open -R "$app"; fi
-diff --git a/LEEME.md b/LEEME.md
-new file mode 100644
-index 0000000..3c15a35
---- /dev/null
-+++ b/LEEME.md
-@@ -0,0 +1,30 @@
-+# X-1000 para Mac · versión experimental M1
-+
-+Adaptación del sampler X-1000 de Manoel Rodrigues, GPL-3.0. Este paquete contiene código fuente y una receta de compilación local. Los rolls se sincronizan por Ableton Link. No requiere Ableton Live ni captura el audio de Serato. Pitch y filtro afectan solo al sample.
-+
-+## Crear la aplicación
-+
-+1. Usa un Mac Apple Silicon con macOS actualizado, las herramientas de desarrollo de Apple y [Homebrew](https://brew.sh). Si faltan las herramientas, ejecuta `xcode-select --install` en Terminal.
-+2. Descomprime el ZIP. En Terminal escribe `bash ` con un espacio al final, arrastra el archivo Compilar.command a la ventana y pulsa Intro.
-+3. El script instala dependencias de desarrollo con Homebrew, descarga ImGui, Ableton Link y miniaudio desde GitHub, compila con dos procesos, ejecuta las pruebas y firma localmente la aplicación. Requiere internet y espacio en disco. No requiere acceso a tu cuenta de GitHub.
-+4. Si termina correctamente, Finder mostrará build-m1/X-1000.app. La app usa bibliotecas locales de Homebrew. No está notarizada ni empaquetada para distribuirse como binario independiente.
-+5. Sigue mac/VERIFICACION.md para la prueba de audio. Importa tus propios samples. No se incluyen grabaciones de terceros.
-+
-+## Perfil inicial del Akai
-+
-+Conecta el MPD218 antes del arranque. El perfil propuesto espera canal MIDI 1, notas consecutivas y CC absolutos. Los programas del Akai pueden variar. El modo MIDI Learn permite cambiar las asignaciones sin modificar el dispositivo. El número de nota es la referencia para asignar cada pad.
-+
-+| Pads | Notas MIDI | Funciones en orden |
-+|---|---|---|
-+| 1 a 4 | 36 a 39 | Rolls de 1/8, 1/4, 1/2 y 1 beat |
-+| 5 a 8 | 40 a 43 | Roll de 2 beats, STOP, sample anterior, siguiente |
-+| 9 a 12 | 44 a 47 | Cuantización, TAP, nudge atrás, nudge adelante |
-+| 13 a 16 | 48 a 51 | Libres |
-+
-+Las perillas usan CC 3 para pitch, CC 9 para filtro y CC 12 para nivel del sampler. Pulsa de nuevo el mismo roll para detenerlo o usa STOP. El volumen inicial es 25 %. Los valores y samples se guardan en ~/Library/Application Support/X-1000 Mac/. Para recuperar el perfil inicial cierra X-1000 y mueve xpad_config.json a otra carpeta.
-+
-+## Procedencia y pruebas
-+
-+Base [manoelpiovesan/x-1000](https://github.com/manoelpiovesan/x-1000/tree/aeecf197cfce578da9f9719c6a33b5bf7dd12aaf) en la revisión aeecf197cfce578da9f9719c6a33b5bf7dd12aaf. Cambios del 29 de diciembre de 2026 bajo GPL-3.0. El README original corresponde al proyecto de origen. La carpeta contiene los fuentes y pruebas, sin dependencias vendorizadas. Compilar.command obtiene las dependencias externas. mac-m1.patch incluye los cambios para aplicar con git apply en la revisión de origen. El workflow mac.yml permite verificar manualmente la compilación en GitHub Actions.
-+
-+Se comprobaron en Linux las pruebas originales con reloj simulado, la persistencia y unicidad del perfil y la sintaxis de las unidades C++ portables. Quedan por probar AppKit, Core MIDI, el enlace real con Serato y el audio compartido con la DDJ-GRV6 en macOS.
 diff --git a/mac/FileDialog.mm b/mac/FileDialog.mm
 new file mode 100644
 index 0000000..a03094c
