@@ -5,44 +5,96 @@ on:
 permissions:
   contents: read
 jobs:
-  arm64:
-    runs-on: macos-26
+  universal:
+    runs-on: macos-15-intel
     timeout-minutes: 25
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Apply Mac port and prepare source
+      - name: Build Apple Silicon and Intel slices and run the tests
         run: |
           git apply mac-m1.patch
-          mkdir dist
-          zip -qr dist/Source.zip CMakeLists.txt src tests mac Compilar.command LICENSE LEEME.md
-      - name: Build and test on arm64
-        run: bash Compilar.command
-      - name: Package local libraries and verify the application
-        run: |
-          brew install dylibbundler
-          app=build-m1/X-1000.app
-          exe="$app/Contents/MacOS/X-1000"
-          libs="$app/Contents/Frameworks"
-          dylibbundler -od -b -x "$exe" -d "$libs" -p '@executable_path/../Frameworks/'
-          for lib in "$libs"/*.dylib; do
-            codesign --force --sign - "$lib"
-          done
+          cat > universal.sh <<'SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          D="$PWD/vendor-mac"
+          mkdir -p "$D"
+          get() {
+            if [ ! -d "$D/$1/.git" ]; then
+              git clone --depth 1 --branch "$3" --recurse-submodules "https://github.com/$2.git" "$D/$1"
+            fi
+            git -C "$D/$1" describe --exact-match --tags | grep -Fx "$3"
+          }
+          get imgui ocornut/imgui v1.91.9b
+          get link Ableton/link Link-3.1.3
+          get audio mackron/miniaudio 0.11.22
+          get rt thestk/rtmidi 6.0.0
+          get rubber breakfastquay/rubberband v3.3.0
+          get glfw glfw/glfw 3.4
+          get json nlohmann/json v3.11.2
+          cat > "$D/CMakeLists.txt" <<'CMAKE'
+          cmake_minimum_required(VERSION 3.21)
+          project(X1000Universal LANGUAGES C CXX OBJCXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_OBJCXX_STANDARD 20)
+          set(BUILD_SHARED_LIBS OFF)
+          set(GLFW_BUILD_DOCS OFF)
+          set(GLFW_BUILD_TESTS OFF)
+          set(GLFW_BUILD_EXAMPLES OFF)
+          set(GLFW_INSTALL OFF)
+          add_subdirectory(glfw)
+          add_library(rt STATIC rt/RtMidi.cpp)
+          target_compile_definitions(rt PRIVATE __MACOSX_CORE__)
+          target_include_directories(rt PUBLIC rt)
+          target_link_libraries(rt PUBLIC "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation" "-framework CoreServices")
+          add_library(rb STATIC rubber/single/RubberBandSingle.cpp)
+          target_include_directories(rb PUBLIC rubber)
+          target_link_libraries(rb PUBLIC "-framework Accelerate")
+          add_library(json INTERFACE)
+          target_include_directories(json INTERFACE json/single_include)
+          add_library(nlohmann_json::nlohmann_json ALIAS json)
+          add_library(PkgConfig::RUBBERBAND ALIAS rb)
+          add_library(PkgConfig::RTMIDI ALIAS rt)
+          add_library(PkgConfig::GLFW3 ALIAS glfw)
+          enable_testing()
+          add_subdirectory(.. project)
+          CMAKE
+          if ! grep -q 'if(NOT TARGET PkgConfig::RTMIDI)' CMakeLists.txt; then
+            sed -i '' -e '/find_package(PkgConfig REQUIRED)/i\
+          if(NOT TARGET PkgConfig::RTMIDI)
+          ' -e '/find_package(nlohmann_json 3.11 REQUIRED)/a\
+          endif()
+          ' -e '/^pkg_check_modules(RTMIDI/i\
+          if(NOT TARGET PkgConfig::RTMIDI)
+          ' -e '/^pkg_check_modules(GLFW3/a\
+          endif()
+          ' CMakeLists.txt
+          fi
+          cmake -S "$D" -B build-universal -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+           -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+           '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64' -DXPAD_USE_ABLETON_LINK=ON \
+           -DABLETON_LINK_DIR="$D/link" -DIMGUI_DIR="$D/imgui" -DMINIAUDIO_DIR="$D/audio"
+          cmake --build build-universal --parallel 3
+          ctest --test-dir build-universal --output-on-failure --no-tests=error
+          app=build-universal/project/X-1000.app
+          bin="$app/Contents/MacOS/X-1000"
+          plutil -lint "$app/Contents/Info.plist"
+          lipo -verify_arch arm64 x86_64 "$bin"
+          otool -arch all -L "$bin"
+          if otool -arch all -L "$bin" | grep -E '/opt/homebrew|/usr/local'; then exit 1; fi
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
-          for obj in "$exe" "$libs"/*.dylib; do
-            otool -L "$obj"
-            if otool -L "$obj" | grep -E '/opt/homebrew|/usr/local'; then exit 1; fi
-          done
-          "$exe" --help
-          ditto -c -k --keepParent "$app" dist/X-1000-arm64.zip
+          "$bin" --help
+          mkdir -p dist
+          ditto -c -k --keepParent "$app" dist/X-1000-Universal.zip
           cp LEEME.md LICENSE mac/VERIFICACION.md dist/
+          zip -qr dist/Source.zip src tests mac CMakeLists.txt Compilar.command universal.sh LICENSE LEEME.md
+          SCRIPT
+          bash universal.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: X-1000-Mac-arm64
+          name: X-1000-Universal
           path: dist/
           if-no-files-found: error
